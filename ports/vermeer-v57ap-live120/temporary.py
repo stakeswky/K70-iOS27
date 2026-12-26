@@ -8,6 +8,7 @@ from k70_round2_trial import (ROOT,REPORT,FASTBOOT,BASELINE_PATH,now,locked_main
     attached,require,selected_route,target,snapshot,read_fastboot_vars,verify_fastboot_vars,RouteError)
 from prelink_phone import fileset_ids
 from transport import usb_devices
+from k70_diag_policy import needs_health, check_trial
 B=Path(__file__).resolve().parent
 def ports():
     # A transient child disappearing from ioreg invalidates that entire
@@ -41,6 +42,12 @@ def bound_loader():
             print('retry USB lookup only',n+1,flush=True)
             time.sleep(.65)
 def boot(tag,role,build,ref):
+    diagnostic = needs_health(role) or needs_health(build.get('variant', ''))
+    if diagnostic:
+        from k70_diag import after_boot
+        uid = check_trial(role, build, load(B / (role + '-proof.json')))
+        health_path = B / (tag + '-usb-health.json')
+        require(not health_path.exists(), 'diagnostic receipt already exists')
     image=ROOT/build['file']
     before=snapshot(75)
     require(100<=before['battery_temp_deci_c']<380,'wait for cool battery')
@@ -58,7 +65,10 @@ def boot(tag,role,build,ref):
     selected_route(target(),read=request,allow_fastboot=False)
     end=time.monotonic()+48
     while time.monotonic()<end and not bound_loader():time.sleep(.5)
-    return send_once(tag,role,build,before,ph,requested)
+    state=send_once(tag,role,build,before,ph,requested)
+    if diagnostic:
+        after_boot(role, uid, health_path)
+    return state
 def send_once(tag,role,build,before,ph,requested):
     image=ROOT/build['file']
     require(not (B/('attempt-'+tag+'.json')).exists() and not output(tag,'boot.json').exists(),'image submission already recorded')

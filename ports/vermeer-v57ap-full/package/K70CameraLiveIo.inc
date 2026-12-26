@@ -26,7 +26,7 @@ struct Engine {
     unsigned gate, activeMask, posted, irqs, late;
     unsigned sofCount, splitEof, rupOnly, busyHits, unexpectedSlot, rearmCount;
     unsigned slotWord[Buffers];
-    unsigned lastPushed, expectSlot, shortArmed, rearmPending, noRefill;
+    unsigned lastPushed, expectSlot, lastDoneSlot, shortArmed, rearmPending, noRefill;
     unsigned curHdr, curFtr, curLong;
     unsigned errTop, errRx, errRdi, errDone, errBus, errFault, errEcc, errCrc;
     int cpuBusySlot, error;
@@ -38,6 +38,7 @@ struct Engine {
         for (unsigned i = 0; i < Buffers; i++) slotWord[i] = words[i];
         lastPushed = push1;
         expectSlot = push0;
+        lastDoneSlot = Buffers;
         posted = initPosted;
         activeMask = (1u << push0) | (1u << push1);
         cpuBusySlot = -1;
@@ -141,6 +142,7 @@ struct Engine {
                         } else {
                             if (!curLong && longSeen) { curHdr = hdr; curFtr = ftr; curLong = 1u; }
                             if (done == 0 && s != expectSlot) ++unexpectedSlot;
+                            lastDoneSlot = s;
                             const uint64_t n = done;
                             auto &f = frames[n & RingMask];
                             f.sof = qsof; f.eof = qeof; f.tick = tick;
@@ -356,7 +358,8 @@ template<class W> struct LivePath {
     bool allowInspect = false;
     bool sessionHalted = false;
     bool sessionArmed = false;
-    unsigned prevEndAddr = 0, prevEndCons = 0;
+    unsigned prevEndAddr = 0, prevEndCons = 0, prevLastDoneSlot = Mem::Buffers;
+    uint64_t prevTotalInFifo = 0, prevCompleted = 0, prevSofCount = 0;
     FrontAck::Log curFront{};
 
     static void store(uintptr_t va, unsigned o, unsigned v) {
@@ -510,16 +513,18 @@ template<class W> struct LivePath {
     }
 
     int runSession(unsigned idx) {
-        const unsigned lastSlot = idx ? Burst::slotOf(slotWord, prevEndAddr) : Mem::Buffers;
-        const bool keepFirst = idx > 0 && lastSlot < Mem::Buffers && prevEndAddr != prevEndCons;
-        const unsigned push0 = keepFirst ? lastSlot : 0;
-        const unsigned push1 = (push0 + 1) % Mem::Buffers;
+        const Burst::ResumePlan plan = idx > 0
+            ? Burst::planResume(slotWord, prevEndAddr, prevEndCons,
+                                prevTotalInFifo, prevCompleted, prevSofCount, prevLastDoneSlot)
+            : Burst::ResumePlan{0u, 2u, 0u, 1u};
+        const unsigned push0 = plan.push0;
+        const unsigned push1 = plan.push1;
         workerSeen = 0; sessFrames = 0; hasPrev = false;
         allowInspect = false; sessionHalted = false; sessionArmed = false;
         curFront = {};
         liveSetState(K70_CAM_STATE_STARTING);
 
-        liveIrq.reset(slotWord, push0, push1, keepFirst ? 1u : 2u);
+        liveIrq.reset(slotWord, push0, push1, plan.pushCount);
         if (!liveIrq.open()) { liveSetState(K70_CAM_STATE_ERROR, -30); return -30; }
         __atomic_store_n(&k70BurstArmed, 1u, __ATOMIC_RELEASE);
 
@@ -532,12 +537,14 @@ template<class W> struct LivePath {
         store(io.csidBase(), Csid::VcDt, PathLatch::Running);
         store(io.front.va, Writer::Cfg, WmGate::Run);
         s.writer = 1;
-        if (!keepFirst) {
+        if (plan.queued == 0u) {
             store(io.front.va, Writer::Address, slotWord[push0]);
             store(io.csidBase(), 0x18u, 0x100010u);
         }
-        store(io.front.va, Writer::Address, slotWord[push1]);
-        store(io.csidBase(), 0x18u, 0x100010u);
+        if (plan.queued <= 1u) {
+            store(io.front.va, Writer::Address, slotWord[push1]);
+            store(io.csidBase(), 0x18u, 0x100010u);
+        }
         store(io.csidBase(), K70Imx::Irq780::Top + 4, RdiArm::Sources | 1u);
         store(io.csidBase(), Csid::Ctrl, 1u);
         sessionArmed = true;
@@ -560,7 +567,7 @@ template<class W> struct LivePath {
                     opt.confirmed = 1; opt.step = 3;
                     allowInspect = true;
                     liveSetState(K70_CAM_STATE_STREAMING);
-                    printf("[k70-cam-live] sess=%u streaming push=%u,%u keep=%u\n", idx, push0, push1, unsigned(keepFirst));
+                    printf("[k70-cam-live] sess=%u streaming push=%u,%u queued=%u live16-wm23-resume\n", idx, push0, push1, plan.queued);
                     while (__atomic_load_n(&gLiveWant, __ATOMIC_ACQUIRE) &&
                            !__atomic_load_n(&gLiveShutdown, __ATOMIC_ACQUIRE)) {
                         if (__atomic_load_n(&gLiveAuto, __ATOMIC_ACQUIRE) && liveIrq.count() >= 30) {
@@ -598,7 +605,13 @@ template<class W> struct LivePath {
             opt.stopAttempt = 1;
             if (wire.run(Optical::Access::Stop)) {
                 opt.stopped = 1;
-                if (wire.run(Optical::Access::VerifyOff)) {
+                bool offOk = wire.run(Optical::Access::VerifyOff);
+                for (unsigned retry = 0; !offOk && retry < 6u; retry++) {
+                    if (!dry.route.owner.guard.gap([]() { IOSleep(10); }) || !owned()) break;
+                    offOk = wire.run(Optical::Access::VerifyOff);
+                }
+                if (offOk) opt.control = 0;
+                if (offOk) {
                     opt.off = 1;
                     const uint64_t tStop = timeUs();
                     unsigned prior = packets();
@@ -624,6 +637,10 @@ template<class W> struct LivePath {
         if (frc && !rc) rc = frc;
         prevEndAddr = io.vfe(Writer::Address);
         prevEndCons = io.vfe(Writer::Consumed);
+        prevLastDoneSlot = liveIrq.lastDoneSlot;
+        prevTotalInFifo = uint64_t(plan.queued) + liveIrq.posted;
+        prevCompleted = liveIrq.count() + liveIrq.busyHits;
+        prevSofCount = liveIrq.sofCount;
         s.totalFrames += liveIrq.count();
         s.totalBusyDrop += liveIrq.busyHits;
         ++s.sessions;

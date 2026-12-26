@@ -19,6 +19,7 @@ static uint32_t gK70CamLastW = 0, gK70CamLastH = 0, gK70CamLastStride = 0;
 static uint32_t gK70CamLastBayer = 0, gK70CamLastBlack = 64, gK70CamLastCrc = 0;
 static uint64_t gK70CamLastSof = 0;
 static int64_t  gK70CamLastAcquireUs = 0;
+static bool     gK70CamLastFrameWasNew = false;
 static kern_return_t gK70CamLastOpenErr = KERN_SUCCESS;
 static kern_return_t gK70CamLastMapErr = KERN_SUCCESS;
 
@@ -40,6 +41,7 @@ static void k70_cam_disconnect_locked(void) {
     }
     gK70CamActiveSlot = 0xFFFFFFFFu;
     gK70CamLastSeq = 0;
+    gK70CamLastFrameWasNew = false;
     k70_demosaic_v6_release_cache();
 }
 
@@ -102,6 +104,7 @@ static bool k70_cam_start(bool isFront, uint32_t *outSlot) {
     if (kr == KERN_SUCCESS) {
         gK70CamActiveSlot = slot;
         gK70CamLastSeq = 0;
+        gK70CamLastFrameWasNew = false;
         k70_awb_reset();
     }
     os_unfair_lock_unlock(&gK70CamLock);
@@ -115,14 +118,16 @@ static void k70_cam_stop(bool isFront) {
         (void)IOConnectCallScalarMethod(gK70CamConn, K70_CAM_SEL_STOP_STREAM, NULL, 0, NULL, NULL);
         gK70CamActiveSlot = 0xFFFFFFFFu;
         gK70CamLastSeq = 0;
+        gK70CamLastFrameWasNew = false;
     }
     k70_demosaic_v6_release_cache();
     os_unfair_lock_unlock(&gK70CamLock);
 }
 
-static bool k70_cam_with_real_frame_v6(bool isFront, bool requireNew, bool fastPreview,
+static bool k70_cam_with_real_frame_v7(bool isFront, bool requireNew, bool fastPreview,
                                        float zoomFactor, float ldcK1, float ldcK2,
                                        uint64_t *outSeq, uint32_t *outCrc, uint64_t *outSof,
+                                       bool *outIsNew,
                                        bool (*renderFn)(const K70RawFrameDesc *desc, void *ctx),
                                        void *ctx) {
     const uint32_t wantSlot = isFront ? 1u : 2u;
@@ -138,7 +143,9 @@ static bool k70_cam_with_real_frame_v6(bool isFront, bool requireNew, bool fastP
     kern_return_t kr = IOConnectCallScalarMethod(gK70CamConn, K70_CAM_SEL_ACQUIRE_FRAME,
                                                  in, 1, out, &outCnt);
     gK70CamLastAcquireUs = k70_now_us() - acq0;
+    bool isNewFrame = false;
     if (kr == KERN_SUCCESS && outCnt >= 9 && out[0] > 0 && out[1] == wantSlot) {
+        isNewFrame        = (out[0] != gK70CamLastSeq);
         gK70CamLastSeq    = out[0];
         gK70CamLastW      = (uint32_t)out[2];
         gK70CamLastH      = (uint32_t)out[3];
@@ -160,6 +167,7 @@ static bool k70_cam_with_real_frame_v6(bool isFront, bool requireNew, bool fastP
         os_unfair_lock_unlock(&gK70CamLock);
         return false;
     }
+    gK70CamLastFrameWasNew = isNewFrame;
     K70RawFrameDesc desc = {
         .data         = gK70CamBuf,
         .dataBytes    = (size_t)gK70CamBufLen,
@@ -180,9 +188,19 @@ static bool k70_cam_with_real_frame_v6(bool isFront, bool requireNew, bool fastP
         if (outSeq) *outSeq = gK70CamLastSeq;
         if (outCrc) *outCrc = gK70CamLastCrc;
         if (outSof) *outSof = gK70CamLastSof;
+        if (outIsNew) *outIsNew = isNewFrame;
     }
     os_unfair_lock_unlock(&gK70CamLock);
     return ok;
+}
+
+static bool k70_cam_with_real_frame_v6(bool isFront, bool requireNew, bool fastPreview,
+                                       float zoomFactor, float ldcK1, float ldcK2,
+                                       uint64_t *outSeq, uint32_t *outCrc, uint64_t *outSof,
+                                       bool (*renderFn)(const K70RawFrameDesc *desc, void *ctx),
+                                       void *ctx) {
+    return k70_cam_with_real_frame_v7(isFront, requireNew, fastPreview, zoomFactor, ldcK1, ldcK2,
+                                      outSeq, outCrc, outSof, NULL, renderFn, ctx);
 }
 
 static bool k70_cam_with_real_frame_ex(bool isFront, bool requireNew,

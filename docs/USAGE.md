@@ -1,6 +1,10 @@
-# Redmi K70 原生 iOS 27 使用与构建教程
+# Redmi K70 原生 iOS 27 历史构建教程
 
-> 适用版本：截至 2026-12-20（`live120cam15` / iOS 27.0.1 Build `24A446` / `v57ap`）  
+> **本教程保留 2026-12-20 的 `live120cam15` 构建示例。项目已于 2026-12-26 在 `live120cam23` 结束开发。**
+>
+> [结项记录](PROGRESS.md)列出各版本的实测范围。[最终版本源码](../ports/vermeer-v57ap-live120/README.md)和[只读诊断](K70-XNU-只读诊断.md)另有说明。旧版命令依赖历史文件，不能直接替换版本号用于 cam23。
+>
+> 目标系统为 iOS 27.0.1（`24A446` / `v57ap`）。
 > 目标设备：国行 Redmi K70 标准版（`vermeer` / `23113RKC6C` / SM8550）
 
 ---
@@ -10,7 +14,7 @@
 1. **仅使用 Fastboot 临时内存引导（`fastboot boot`）**：严禁执行 `fastboot flash` 刷写 Android 原厂分区（如 `boot_a/b`、`init_boot_a/b`、`dtbo_a/b`、`vendor_boot_a/b` 等）。
 2. **先做完整备份**：在任何分区或引导操作前，务必完整备份手机重要个人数据及原厂 14 个启动相关分区与 `sda`/`sde` 分区表（GPT），切勿公开 `private/` 目录。
 3. **本仓库不含闭源固件**：原厂 Xiaomi HyperOS OTA、Apple iOS 27.0.1 IPSW 及预链接镜像均需用户自行合规获取并在本地构建。
-4. **实验性质声明**：当前仍处于持续开发与真机验收阶段，不建议在主力日常机上无备份尝试。
+4. **实验性质声明**：项目已结束开发，部分日用功能未通过真机验收，不建议在主力机上尝试。
 
 ---
 
@@ -49,10 +53,11 @@ python3.11 -m venv tools/env
 ./bin/host python -m pip install PyYAML cryptography edk2-pytool-extensions edk2-pytool-library pefile GitPython rich
 ```
 
-运行基础单元测试确认宿主机环境正常：
+用下列命令检查诊断工具和解析逻辑。两条命令都不要求设备连接、历史记录或系统镜像。
 
 ```sh
-./bin/host python -m unittest tests/test_bridge.py
+./bin/k70-diag --help
+./bin/host python -B ports/vermeer-v57ap-full/tests/test_k70_diag.py
 ```
 
 ---
@@ -124,7 +129,7 @@ clone_pin lineage-vermeer-modules https://github.com/LineageOS/android_kernel_xi
 
 ---
 
-## 5. 构建全外设镜像与最新 `live120cam15`
+## 5. 全外设镜像与 `live120cam15` 构建示例
 
 ### 5.1 标准全外设构建入口（`ports/vermeer-v57ap-full/`）
 
@@ -136,7 +141,7 @@ clone_pin lineage-vermeer-modules https://github.com/LineageOS/android_kernel_xi
 ./bin/host python tools/full_ios27_build.py pack <variant>
 ```
 
-### 5.2 构建最新 `live120cam13` → `cam14` → `cam15` 统一实机栈（`ports/vermeer-v57ap-live120/`）
+### 5.2 构建 `live120cam13` → `cam14` → `cam15` 统一实机栈（`ports/vermeer-v57ap-live120/`）
 
 1. **配置脱敏环境变量**：
    ```sh
@@ -255,11 +260,18 @@ idevicediagnostics restart
 # 方式二：直接在手机上正常关机 / 重启
 ```
 
-重启后手机自动回到原厂 **HyperOS B 槽**。
+在本项目记录的原厂 B 槽配置下，重启可能回到 **HyperOS**。
 
 ### 离线回归与完整性核验（不连接手机）
 
-当本地保留完整构建与备份清单时，可运行以下离线核验脚本：
+仅有公开源码、上游依赖和 Mac 开发环境时，可运行 [驱动回归](../ports/vermeer-v57ap-full/tests/run_round2.sh) 与 [cam23 对照](../ports/vermeer-v57ap-full/tests/run_cam23_checks.sh)。前者已包含后者。媒体测试另需 `ffmpeg` 与 `ffprobe`。
+
+```sh
+bash ports/vermeer-v57ap-full/tests/run_round2.sh
+bash ports/vermeer-v57ap-full/tests/run_cam22_media.sh
+```
+
+下列历史检查和 `tests/` 中的 110 项测试使用 `private/`、`reports/`、`cache/` 和 `build/` 下的实际文件，包括设备备份、启动记录和生成的设备树。缺少它们时，全量检查会失败。原始记录应保留在本机。
 
 ```sh
 ./bin/verify                    # 基础环境与单元测试检查

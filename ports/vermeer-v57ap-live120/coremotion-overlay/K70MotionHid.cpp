@@ -5,7 +5,11 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOLib.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSIterator.h>
+#include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
+#include <kern/clock.h>
 #include "K70MotionReport.h"
 #if defined(K70_MOTION_FEATURE)
 #if !defined(K70_MOTION_INTERVAL)
@@ -13,7 +17,6 @@
 #endif
 #include "K70MotionFeature.h"
 #if defined(K70_MOTION_CURRENT)
-#include <kern/clock.h>
 #include "K70MotionCurrent.h"
 #endif
 #endif
@@ -25,6 +28,8 @@ class K70MotionHid : public IOHIDDevice {
     IOWorkLoop *loop=nullptr;
     unsigned index=0;
     unsigned active=0;
+    unsigned alsBound=0;
+    uint64_t lastOrientTs=0;
 #if defined(K70_MOTION_INTERVAL)
     uint32_t configuredUs=0;
 #endif
@@ -33,15 +38,37 @@ class K70MotionHid : public IOHIDDevice {
     unsigned sampled=0,requested=0;
 #if defined(K70_MOTION_CURRENT)
     K70Motion::Current currentReport;
+    K70Motion::DiscreteCurrent discreteReport;
     unsigned reads=0;
     static uint64_t monotonicUs(){
         uint64_t ns=0;
         absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
         return ns/1000;
     }
+    IOReturn readDiscreteInput(IOMemoryDescriptor *mem,IOOptionBits options){
+        const size_t want=K70Motion::DiscreteCurrent::expectedLen(index);
+        if(!mem || !want || (options&0xff) || mem->getLength()!=want)return kIOReturnUnsupported;
+        const unsigned epoch=k70_qrtr_epoch();
+        if(!__atomic_load_n(&active,__ATOMIC_ACQUIRE) || !epoch)return kIOReturnOffline;
+        uint8_t buf[K70Motion::DiscreteCurrent::kMaxBytes]={};
+        if(!discreteReport.copy(index,epoch,0,mem->getLength(),buf))return kIOReturnNotReady;
+        if(index==5){
+            // Ensure resubscribe/initial query timestamp is strictly non-zero and monotonic.
+            K70Motion::OrientationReport r{};
+            memcpy(&r,buf,sizeof r);
+            if(!r.timestamp){
+                lastOrientTs=K70Motion::nextMonotonicTimestamp(mach_absolute_time(),lastOrientTs);
+                r.timestamp=lastOrientTs;
+                memcpy(buf,&r,sizeof r);
+            }
+        }
+        if(mem->writeBytes(0,buf,want)!=want)return kIOReturnBadArgument;
+        return kIOReturnSuccess;
+    }
     IOReturn readInput(IOMemoryDescriptor *mem,IOOptionBits options){
-        if(!mem || !K70Motion::Period::slotEnabled(index) || (options&0xff) ||
-           mem->getLength()!=sizeof(K70Motion::Payload))return kIOReturnUnsupported;
+        if(!mem || (options&0xff))return kIOReturnUnsupported;
+        if(!K70Motion::Period::slotEnabled(index))return readDiscreteInput(mem,options);
+        if(mem->getLength()!=sizeof(K70Motion::Payload))return kIOReturnUnsupported;
         const unsigned epoch=k70_qrtr_epoch();
         if(!__atomic_load_n(&active,__ATOMIC_ACQUIRE) || !epoch)return kIOReturnOffline;
         const unsigned us=period.current(index,epoch,0,sizeof(uint32_t));
@@ -60,6 +87,14 @@ class K70MotionHid : public IOHIDDevice {
 #endif
     IOReturn feature(IOMemoryDescriptor *mem,IOHIDReportType type,IOOptionBits options,bool put){
         if(!mem || type!=kIOHIDReportTypeFeature || (options&255))return kIOReturnUnsupported;
+        if(index==2){
+            // Feature (0x20/0x0830 Connection Type: PC Integrated = 1) read by AppleHIDALS.plugin
+            // (AppleUSBALS::getConnectionType) so CoreBrightness marks this ALS Built-In=true.
+            if(put || mem->getLength()!=sizeof(uint8_t))return kIOReturnUnsupported;
+            const uint8_t integrated=1u;
+            return mem->writeBytes(0,&integrated,sizeof integrated)==sizeof integrated
+                ? kIOReturnSuccess : kIOReturnBadArgument;
+        }
         const unsigned epoch=k70_qrtr_epoch();
         const uint32_t us=period.current(index,epoch,options&255,mem->getLength());
         if(!us)return kIOReturnNotReady;
@@ -77,6 +112,35 @@ class K70MotionHid : public IOHIDDevice {
         return accepted?kIOReturnSuccess:kIOReturnUnsupported;
     }
 #endif
+    void bindAlsPluginChild(){
+        if(index!=2 || __atomic_load_n(&alsBound,__ATOMIC_ACQUIRE))return;
+        OSIterator *it=getChildIterator(gIOServicePlane);
+        if(!it)return;
+        bool found=false;
+        while(OSObject *obj=it->getNextObject()){
+            IOService *child=OSDynamicCast(IOService,obj);
+            if(!child)continue;
+            OSDictionary *plug=OSDictionary::withCapacity(1);
+            OSString *path=OSString::withCString("AppleHIDALSService.kext/PlugIns/AppleHIDALS.plugin");
+            if(plug && path){
+                plug->setObject("0516B563-B15B-11DA-96EB-0014519758EF",path);
+                child->setProperty("IOCFPlugInTypes",plug);
+                child->setProperty("HIDServiceSupport",true);
+                child->setProperty("Built-In",true);
+                child->setProperty("DisplayIntegrated",true);
+                child->setProperty("als-lgp-version",1ULL,32);
+                child->registerService();
+                __atomic_store_n(&alsBound,1u,__ATOMIC_RELEASE);
+                found=true;
+                printf("[k70-als-bind] AppleHIDALS.plugin attached to %s (Built-In=1 DisplayIntegrated=1)\n",
+                       child->getName() ? child->getName() : "child");
+            }
+            OSSafeReleaseNULL(path);
+            OSSafeReleaseNULL(plug);
+            if(found)break;
+        }
+        it->release();
+    }
 public:
     void selectSlot(unsigned i){index=i;}
 #if defined(K70_MOTION_FEATURE)
@@ -114,11 +178,22 @@ public:
 #endif
     IOWorkLoop *getWorkLoop() const override {return loop;}
     OSString *newTransportString() const override {return OSString::withCString("SSC");}
+    OSNumber *newVendorIDNumber() const override {
+        // AppleUSBALSService matches PrimaryUsagePage=0x20, PrimaryUsage=0x41, VendorID=1452 (0x05AC).
+        return index==2?OSNumber::withNumber(1452ULL,32):nullptr;
+    }
+    OSNumber *newProductIDNumber() const override {
+        return index==2?OSNumber::withNumber(0x0262ULL,32):nullptr;
+    }
+    OSNumber *newVersionNumber() const override {
+        // AppleUSBALS::probe requires VersionNumber via IORegistryEntrySearchCFProperty.
+        return index==2?OSNumber::withNumber(0x0100ULL,32):nullptr;
+    }
     OSString *newProductString() const override {
         return OSString::withCString(index==0?"K70 LSM6DSV Acceleration":
             index==1?"K70 LSM6DSV Angular Velocity":index==2?"K70 TCS3720 Illuminance":
             index==3?"K70 TCS3720 Proximity":index==4?"K70 QMC630x Magnetic Field":
-            "K70 LSM6DSV Inclination");
+            "K70 LSM6DSV Device Orientation");
     }
     IOReturn newReportDescriptor(IOMemoryDescriptor **result) const override {
 #if defined(K70_MOTION_FEATURE)
@@ -133,7 +208,14 @@ public:
     }
     bool start(IOService *parent) override {
         loop=IOWorkLoop::workLoop();
-        if(!loop || !setProperty("HIDDefaultBehavior",true) || !setProperty("Built-In",true))return false;
+        // ReportPoolSize=10 matches HIDDriverKit's max pool cap (default 1 starves on
+        // batched 20 ms SSC drains and causes 150-300/s temporary-buffer allocations).
+        if(!loop || !setProperty("HIDDefaultBehavior",true) || !setProperty("Built-In",true) ||
+           !setProperty("ReportPoolSize",10u,32))return false;
+        if(index==2){
+            setProperty("DisplayIntegrated",true);
+            setProperty("als-lgp-version",1ULL,32);
+        }
 #if defined(K70_MOTION_FAST)
 #if !defined(K70_MOTION_FEATURE) || !defined(K70_MOTION_INTERVAL)
 #error "Physical, interval-qualified SSC reports required"
@@ -146,6 +228,7 @@ public:
 #endif
         if(!IOHIDDevice::start(parent))return false;
         __atomic_store_n(&active,1u,__ATOMIC_RELEASE);
+        if(index==2)bindAlsPluginChild();
         return true;
     }
     void stop(IOService *parent) override {
@@ -154,6 +237,7 @@ public:
         period.revoke();
 #if defined(K70_MOTION_CURRENT)
         currentReport.close();
+        discreteReport.close();
 #endif
 #endif
         IOHIDDevice::stop(parent);
@@ -169,9 +253,28 @@ public:
     IOReturn submit(K70Motion::Payload &r,unsigned gen) {
 #endif
         if(!__atomic_load_n(&active,__ATOMIC_ACQUIRE) || gen!=k70_qrtr_epoch())return kIOReturnOffline;
-        const uint8_t nearField=(uint8_t)r.axis[0];
-        const void *bytes=index==3?(const void *)&nearField:(const void *)&r;
-        size_t size=index==3?sizeof nearField:(index==2?sizeof r.axis[0]:sizeof r);
+        if(index==2 && !__atomic_load_n(&alsBound,__ATOMIC_ACQUIRE))bindAlsPluginChild();
+        K70Motion::OrientationReport orientReport{};
+        const uint8_t proxByte=(uint8_t)r.axis[0];
+        const void *bytes=&r;
+        size_t size=sizeof r;
+        if(index==5){
+            if(!K70Motion::encodeOrientationReport((uint8_t)r.axis[0],mach_absolute_time(),lastOrientTs,orientReport))
+                return kIOReturnBadArgument;
+            bytes=&orientReport;
+            size=sizeof orientReport;
+        }else if(index==3){
+            bytes=&proxByte;
+            size=sizeof proxByte;
+        }else if(index==2){
+            bytes=&r.axis[0];
+            size=sizeof r.axis[0];
+        }
+#if defined(K70_MOTION_CURRENT)
+        if(!K70Motion::Period::slotEnabled(index) && K70Motion::DiscreteCurrent::expectedLen(index)){
+            (void)discreteReport.publish(index,gen,bytes,size);
+        }
+#endif
         auto mem=IOBufferMemoryDescriptor::withBytes(bytes,size,kIODirectionNone);
         if(!mem)return kIOReturnNoMemory;
         IOReturn rc=handleReport(mem,kIOHIDReportTypeInput,0);
@@ -201,7 +304,7 @@ extern "C" int k70_motion_report(unsigned epoch,unsigned slot,uint64_t ticks,con
     if(!p || slot>=6 || (failed&(1u<<slot)) || epoch!=k70_qrtr_epoch())return -19;
 #if defined(K70_MOTION_INTERVAL)
     const uint32_t usec=K70Motion::configuredInterval(slot,rateMilli);
-    if((slot==0 || slot==1 || slot==5) && !usec)return -22;
+    if((slot==0 || slot==1) && !usec)return -22;
 #endif
 #if defined(K70_MOTION_CURRENT)
     uint64_t receivedNs=0;

@@ -21,6 +21,8 @@
 #include <string.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
+#include "K70BacklightPolicy.h"
+#include "K70AmbientPolicy.h"
 
 extern "C" uint64_t mach_continuous_time(void);
 extern "C" void fuxi_cpufreq_display_power(bool on);
@@ -31,15 +33,28 @@ extern "C" void k70_dpu_wait_tx_idle(uint32_t max_us) __attribute__((weak_import
 
 static volatile uint32_t gLastLit = 1400u;
 static volatile bool gDisplayPowered = true;
-static volatile bool gSliderAuthoritative = false;
 static volatile bool gReqScheduled = false;
 static volatile bool gForceSend = false;
 static uint32_t gLastSentLevel = 0xffffffffu;
+static IOLock *gPolicyLock = nullptr;
+static K70BacklightPolicy::State gPolicy{};
+static K70Ambient::State gAmbient{};
+
+static uint64_t continuousNs(void) {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
+    return ns;
+}
 
 // [0] stage (1 mapped, 2 DSI host checked, 3 published, 4 AppleARMBacklight impersonated, <0 failed step),
 // [1] brightness requests, [2] last level written, [3] DSI version, [4] DSI CTRL, [5] TRIG_CTRL,
 // [6] DMA base, [7] commands sent, [8] command timeouts/errors, [9] last error, [10] longest command (us)
 extern "C" { volatile int32_t native_backlight_stats[16]; }
+
+#if defined(K70_DIAGNOSTIC_SNAPSHOT) && K70_DIAGNOSTIC_SNAPSHOT
+#include <libkern/c++/OSSerialize.h>
+#include "K70DiagnosticSnapshot.inc"
+#endif
 
 namespace {
 constexpr uint64_t kDsi0 = 0xae94000;
@@ -81,12 +96,14 @@ int dsiSend(uint32_t w0, uint32_t w1, unsigned count) {
         for (unsigned wait = 0; wait < 20000 && __atomic_load_n(&k70_dpu_tx_busy, __ATOMIC_ACQUIRE); wait += 50)
             IODelay(50);
     }
+    if (__atomic_load_n(&k70_dpu_tx_busy, __ATOMIC_ACQUIRE)) return 2;
     if ((rd(kCtrl) & 5u) != 5u) return 1;
     if (rd(kStatus) & 2u) return 2;
     if (rd(kTpgCtrl)) return 3;
     if (rd(kIntCtrl) & kIntError) return 4;
     const uint32_t dma = rd(kDmaCtrl), schedule = rd(kDmaSchedule), length = rd(kDmaLen);
     wr(kIntCtrl, (rd(kIntCtrl) & ~kIntStatusBits) | kIntDmaDone);
+    if (rd(kIntCtrl) & kIntDmaDone) return 3;
     wr(kTpgCtrl, 0x30006);
     wr(kTpgFifo, w0);
     wr(kTpgFifo, count == 2 ? w1 : 0);
@@ -96,7 +113,8 @@ int dsiSend(uint32_t w0, uint32_t w1, unsigned count) {
     wr(kDmaTrigger, 1);
     int rc = 6;
     uint32_t status = 0;
-    unsigned us = 0;
+    IODelay(10);
+    unsigned us = 10;
     for (; us < 50000; us += 10) {
         status = rd(kIntCtrl);
         if (status & kIntError) { rc = 5; break; }
@@ -117,7 +135,16 @@ int dsiSend(uint32_t w0, uint32_t w1, unsigned count) {
 int sendLevel(uint32_t level) {
     if (gQuietUntil && mach_absolute_time() < gQuietUntil) return -1;
     // Big-endian DCS long write 0x51 <hi> <lo> (qcom,mdss-dsi-bl-inverted-dbv)
-    const int rc = dsiSend(0xc0390003u, 0xff000051u | ((level & 0xffu) << 16) | (((level >> 8) & 0xffu) << 8), 2);
+    // n11_42_02_0a_dsc_cmd uses a long write for 53 20. Enable normal
+    // display brightness control once on wake, then write the 12-bit DBV.
+    static bool controlReady = false;
+    int rc = 0;
+    if (level && !controlReady) {
+        rc = dsiSend(0xc0390002u, 0x00002053u, 2);
+        controlReady = !rc;
+    }
+    if (!level) controlReady = false;
+    if (!rc) rc = dsiSend(0xc0390003u, 0x00000051u | ((level & 0xffu) << 16) | (((level >> 8) & 0xffu) << 8), 2);
     if (rc) {
         native_backlight_stats[8] = native_backlight_stats[8] + 1;
         native_backlight_stats[9] = rc;
@@ -132,12 +159,6 @@ int sendLevel(uint32_t level) {
     }
     native_backlight_stats[7] = native_backlight_stats[7] + 1;
     native_backlight_stats[2] = (int32_t)level;
-    const int32_t sent = native_backlight_stats[7];
-    static uint32_t lastSent = 1;
-    if (sent <= 10 || sent % 100 == 0 || level <= kMinLevel || level >= kMaxLevel - 16 || lastSent <= kMinLevel)
-        printf("[k70-backlight] level %u (0x%x) sent (commands=%d longest=%dus)\n",
-               level, level, sent, native_backlight_stats[10]);
-    lastSent = level;
     return 0;
 }
 }  // namespace
@@ -165,7 +186,6 @@ class FuxiBacklight : public IOService {
             else printf("[k70-backlight] level 0x%x given up after %u retries\n", clamped, retries);
         } else {
             gLastSentLevel = clamped;
-            if (retries) printf("[k70-backlight] level 0x%x sent after %u retries\n", clamped, retries);
             retries = 0;
             retry->cancelTimeout();
         }
@@ -251,13 +271,18 @@ public:
         return true;
     }
     bool startBacklight() {
+        gPolicyLock = IOLockAlloc();
         loop = IOWorkLoop::workLoop();
         fade = IOTimerEventSource::timerEventSource(this, &FuxiBacklight::fadeStep);
         request = IOTimerEventSource::timerEventSource(this, &FuxiBacklight::requestFired);
         retry = IOTimerEventSource::timerEventSource(this, &FuxiBacklight::retryFired);
         sleepPower = IOTimerEventSource::timerEventSource(this, &FuxiBacklight::sleepPowerFired);
-        if (!loop || !fade || !request || !retry || !sleepPower || loop->addEventSource(fade) ||
+        if (!gPolicyLock || !loop || !fade || !request || !retry || !sleepPower || loop->addEventSource(fade) ||
             loop->addEventSource(request) || loop->addEventSource(retry) || loop->addEventSource(sleepPower)) return false;
+        gPolicy = K70BacklightPolicy::State{};
+        gPolicy.minLevel = kMinLevel;
+        gPolicy.maxLevel = kMaxLevel;
+        gPolicy.lastLit = 1400u;
         level = to = 1400u;
         uint32_t control = 1;
         PE_parse_boot_argn("backlight-control", &control, sizeof control);
@@ -273,6 +298,13 @@ public:
         }
         publishCalibration();
         publish(level);
+#if defined(K70_DIAGNOSTIC_SNAPSHOT) && K70_DIAGNOSTIC_SNAPSHOT
+        // Only the diagnostic image publishes this computed read-only property.
+        if (OSSerializer *s = OSSerializer::forTarget(this, k70SerializeHealth)) {
+            setProperty("K70HealthV1", s);
+            s->release();
+        }
+#endif
         setProperty("displayOnContinuousTimestamp", (unsigned long long)mach_continuous_time(), 64);
         __atomic_store_n(&gInstance, this, __ATOMIC_RELEASE);
         registerService();
@@ -280,6 +312,12 @@ public:
         printf("[k70-backlight] published (stage=%d range=%u..%u AppleARMBacklight=%s)\n",
                native_backlight_stats[0], kMinLevel, kMaxLevel, impersonated ? "yes" : "no");
         return true;
+    }
+    void scheduleAmbient(uint32_t target, int32_t mlux) {
+        if (!__atomic_exchange_n(&gReqScheduled, true, __ATOMIC_ACQ_REL)) request->setTimeoutMS(kStepMs);
+        if (__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE))
+            publish(__atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE));
+        printf("[k70-backlight] als mlux=%d level=%u\n", mlux, target);
     }
     void queueDirectLevel(uint32_t target) {
         if (target < kMinLevel) target = kMinLevel;
@@ -293,6 +331,12 @@ public:
     }
     void onDisplayPower(bool on) {
         const bool wasOn = __atomic_exchange_n(&gDisplayPowered, on, __ATOMIC_ACQ_REL);
+        if (gPolicyLock) {
+            IOLockLock(gPolicyLock);
+            if (wasOn != on) gAmbient.reset(gAmbient.enabled);
+            if (wasOn != on) gPolicy.onDisplayPower(on);
+            IOLockUnlock(gPolicyLock);
+        }
         if (on) {
             if (sleepPower) sleepPower->cancelTimeout();
             fuxi_cpufreq_display_power(true);
@@ -306,7 +350,6 @@ public:
             __atomic_store_n(&gRequest, 1ull << 63 | (uint64_t)restore << 16, __ATOMIC_RELEASE);
             __atomic_store_n(&gReqScheduled, true, __ATOMIC_RELEASE);
             request->setTimeoutUS(1);
-            if (!wasOn) printf("[k70-backlight] display power ON: restoring level %u\n", restore);
         } else {
             if (sleepPower) sleepPower->setTimeoutMS(1500);
             const uint32_t fadeMs = wasOn ? 185u : 0u;
@@ -314,7 +357,6 @@ public:
             __atomic_store_n(&gRequest, 1ull << 63 | (uint64_t)fadeMs, __ATOMIC_RELEASE);
             __atomic_store_n(&gReqScheduled, true, __ATOMIC_RELEASE);
             request->setTimeoutUS(1);
-            if (wasOn) printf("[k70-backlight] display power OFF (fade=%ums lastLit=%u)\n", fadeMs, __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE));
         }
     }
     using IOService::copyProperty;
@@ -349,59 +391,88 @@ public:
     IOReturn setProperties(OSObject *properties) override {
         OSDictionary *dictionary = OSDynamicCast(OSDictionary, properties);
         if (!dictionary) return kIOReturnBadArgument;
+        if (OSNumber *automatic = OSDynamicCast(OSNumber, dictionary->getObject("k70-auto"))) {
+            const bool on = automatic->unsigned32BitValue() != 0;
+            IOLockLock(gPolicyLock);
+            if (gAmbient.enabled != on) gAmbient.reset(on);
+            IOLockUnlock(gPolicyLock);
+            printf("[k70-backlight] automatic=%u\n", (unsigned)on);
+            return kIOReturnSuccess;
+        }
         if (OSNumber *pwr = OSDynamicCast(OSNumber, dictionary->getObject("fuxi-display-power"))) {
             onDisplayPower(pwr->unsigned32BitValue() != 0);
             return kIOReturnSuccess;
         }
-        if (OSString *diag = OSDynamicCast(OSString, dictionary->getObject("fuxi-bl-diag"))) {
-            static uint32_t diagCount = 0;
-            if (__atomic_fetch_add(&diagCount, 1u, __ATOMIC_RELAXED) < 80u) {
-                printf("[k70-backlight] diag: %s\n", diag->getCStringNoCopy());
-            }
+        uint32_t rawGoal = 0;
+        uint64_t milliseconds = 0;
+        K70BacklightPolicy::Source src = K70BacklightPolicy::Source::Brightness;
+        if (OSNumber *fuxiSlider = OSDynamicCast(OSNumber, dictionary->getObject("fuxi-slider"))) {
+            src = K70BacklightPolicy::Source::Slider;
+            rawGoal = levelForSlider(fuxiSlider->unsigned32BitValue());
+        } else if (OSNumber *nits = OSDynamicCast(OSNumber, dictionary->getObject("brightness-nits"))) {
+            src = K70BacklightPolicy::Source::Nits;
+            rawGoal = levelForNits((int32_t)nits->unsigned32BitValue());
+        } else if (OSNumber *brightness = OSDynamicCast(OSNumber, dictionary->getObject("brightness"))) {
+            src = K70BacklightPolicy::Source::Brightness;
+            OSNumber *fadePeriod = OSDynamicCast(OSNumber, dictionary->getObject("FadePeriod"));
+            const int32_t requested = (int32_t)brightness->unsigned32BitValue();
+            rawGoal = requested < 0 ? 0 : (uint32_t)requested > kMaxLevel ? kMaxLevel : (uint32_t)requested;
+            milliseconds = fadePeriod ? ((uint64_t)fadePeriod->unsigned32BitValue() * 1000) >> 16 : 0;
+            if (milliseconds > 5000) milliseconds = 5000;
+        } else {
             return kIOReturnSuccess;
         }
-        uint32_t goal;
-        uint64_t milliseconds = 0;
-        const char *source = "";
-        if (OSNumber *fuxiSlider = OSDynamicCast(OSNumber, dictionary->getObject("fuxi-slider"))) {
-            __atomic_store_n(&gSliderAuthoritative, true, __ATOMIC_RELEASE);
-            goal = levelForSlider(fuxiSlider->unsigned32BitValue());
-            source = " (slider)";
-            if (!__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) {
+        K70BacklightPolicy::Decision dec{};
+        const uint64_t nowNs = continuousNs();
+        if (gPolicyLock) {
+            IOLockLock(gPolicyLock);
+            gPolicy.powered = __atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE);
+            gPolicy.lastLit = __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE);
+            // Only a real slider write establishes a preference. The ambient
+            // worker below owns automatic changes; an echo from the old nits
+            // curve must not replace it. Keep separate wake and sleep paths.
+            if (src == K70BacklightPolicy::Source::Slider) {
+                gAmbient.manual(rawGoal);
+#if defined(K70_CAM22)
+            } else if (gPolicy.ignoreEcho(src, rawGoal, gAmbient.selected)) {
+#else
+            } else if (gAmbient.selected && gPolicy.powered && rawGoal && !milliseconds) {
+#endif
+                IOLockUnlock(gPolicyLock);
+                return kIOReturnSuccess;
+            }
+            dec = gPolicy.evaluate(src, rawGoal, nowNs);
+            IOLockUnlock(gPolicyLock);
+        } else {
+            dec.apply = true;
+            dec.effectiveGoal = rawGoal;
+        }
+        if (dec.ignoredByHoldoff) {
+            // Keep attribution for manual holdoff without logging every slider event.
+            static unsigned reports = 0;
+            if (__atomic_fetch_add(&reports, 1u, __ATOMIC_RELAXED) < 4u)
+                printf("[k70-backlight] holdoff ignored level=%u\n", rawGoal);
+            return kIOReturnSuccess;
+        }
+        if (dec.wakeTriggered) {
+            if (src == K70BacklightPolicy::Source::Slider) {
                 __atomic_store_n(&gDisplayPowered, true, __ATOMIC_RELEASE);
                 if (sleepPower) sleepPower->cancelTimeout();
                 fuxi_cpufreq_display_power(true);
                 fuxi_gpu_display_power(true);
                 fuxi_wifi_display_power(true);
                 setProperty("displayOnContinuousTimestamp", (unsigned long long)mach_continuous_time(), 64);
+            } else {
+                onDisplayPower(true);
             }
-        } else if (__atomic_load_n(&gSliderAuthoritative, __ATOMIC_ACQUIRE)) {
-            return kIOReturnSuccess;
-        } else if (OSNumber *nits = OSDynamicCast(OSNumber, dictionary->getObject("brightness-nits"))) {
-            goal = levelForNits((int32_t)nits->unsigned32BitValue());
-            source = " (nits)";
-            if (goal && !__atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE)) onDisplayPower(true);
-        } else if (OSNumber *brightness = OSDynamicCast(OSNumber, dictionary->getObject("brightness"))) {
-            OSNumber *fadePeriod = OSDynamicCast(OSNumber, dictionary->getObject("FadePeriod"));
-            const int32_t requested = (int32_t)brightness->unsigned32BitValue();
-            goal = requested < 0 ? 0 : (uint32_t)requested > kMaxLevel ? kMaxLevel : (uint32_t)requested;
-            milliseconds = fadePeriod ? ((uint64_t)fadePeriod->unsigned32BitValue() * 1000) >> 16 : 0;
-            if (milliseconds > 5000) milliseconds = 5000;
-        } else {
-            return kIOReturnSuccess;
         }
-        const bool powered = __atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE);
-        if (goal == 0 && powered) {
-            uint32_t keep = __atomic_load_n(&gLastLit, __ATOMIC_ACQUIRE);
-            if (keep < kMinLevel) keep = 1400u;
+        if (dec.clampedZeroWhileAwake) {
             setProperty("displayOnContinuousTimestamp", (unsigned long long)mach_continuous_time(), 64);
-            publish(keep);
+            publish(dec.effectiveGoal);
             return kIOReturnSuccess;
         }
+        const uint32_t goal = dec.effectiveGoal;
         native_backlight_stats[1] = native_backlight_stats[1] + 1;
-        const int32_t n = native_backlight_stats[1];
-        if (n <= 8 || n % 100 == 0 || goal <= kMinLevel || goal >= kMaxLevel - 16)
-            printf("[k70-backlight] request #%d level %u (0x%x) fade %llu ms%s\n", n, goal, goal, milliseconds, source);
         if (goal) __atomic_store_n(&gLastLit, goal, __ATOMIC_RELEASE);
         __atomic_store_n(&gRequest, 1ull << 63 | (uint64_t)goal << 16 | milliseconds, __ATOMIC_RELEASE);
         if (!__atomic_exchange_n(&gReqScheduled, true, __ATOMIC_ACQ_REL)) {
@@ -427,11 +498,26 @@ OSDefineDefaultStructors(FuxiBacklight, IOService)
 OSDefineMetaClassAndStructors(FuxiBacklight, IOService)
 #endif
 
-extern "C" void fuxi_backlight_display_power(bool on) {
-    __atomic_store_n(&gDisplayPowered, on, __ATOMIC_RELEASE);
-    if (FuxiBacklight *instance = __atomic_load_n(&FuxiBacklight::gInstance, __ATOMIC_ACQUIRE)) {
-        instance->onDisplayPower(on);
+extern "C" void k70_backlight_ambient(int32_t mlux) {
+    FuxiBacklight *bl = __atomic_load_n(&FuxiBacklight::gInstance, __ATOMIC_ACQUIRE);
+    if (!bl || mlux < 0) return;
+    const uint64_t ns = continuousNs();
+    IOLockLock(gPolicyLock);
+    uint32_t goal = gAmbient.update(ns, (uint32_t)mlux,
+        __atomic_load_n(&gDisplayPowered, __ATOMIC_ACQUIRE), gPolicy.sliderHoldoffUntilNs);
+    if (goal) {
+        __atomic_store_n(&gLastLit, goal, __ATOMIC_RELEASE);
+        __atomic_store_n(&gRequest, (1ull << 63) | ((uint64_t)goal << 16) | 480u, __ATOMIC_RELEASE);
+        ++gPolicy.autoCount;
     }
+    IOLockUnlock(gPolicyLock);
+    if (goal) bl->scheduleAmbient(goal, mlux);
+}
+
+extern "C" void fuxi_backlight_display_power(bool on) {
+    if (FuxiBacklight *instance = __atomic_load_n(&FuxiBacklight::gInstance, __ATOMIC_ACQUIRE))
+        instance->onDisplayPower(on);
+    else __atomic_store_n(&gDisplayPowered, on, __ATOMIC_RELEASE);
 }
 
 extern "C" void k70_backlight_wake_if_off(void) {
@@ -454,10 +540,8 @@ extern "C" void fuxi_backlight_start(void) {
     gDsi = gDsiMap ? reinterpret_cast<volatile uint32_t *>(gDsiMap->getVirtualAddress()) : nullptr;
     if (!gDsi) { fail(1, -12); return; }
     native_backlight_stats[0] = 1;
-    const uint32_t ctrl = rd(kCtrl), status = rd(kStatus), tpg = rd(kTpgCtrl), intr = rd(kIntCtrl);
+    const uint32_t ctrl = rd(kCtrl);
     native_backlight_stats[4] = (int32_t)ctrl;
-    printf("[k70-backlight] DSI0 ctrl=0x%x status=0x%x tpg=0x%x int=0x%x dma_ctrl=0x%x schedule=0x%x\n",
-           ctrl, status, tpg, intr, rd(kDmaCtrl), rd(kDmaSchedule));
     if ((ctrl & 5) != 5) { fail(3, (int)ctrl); return; }
     native_backlight_stats[0] = 2;
     FuxiBacklight *backlight = OSTypeAlloc(FuxiBacklight);

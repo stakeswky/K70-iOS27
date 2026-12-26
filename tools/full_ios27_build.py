@@ -1702,6 +1702,9 @@ def pack_variant(vname):
     day_fd_sha = sha(uefi_fd)
     require(day_fd_sha == uefi_meta['fd_sha256'], 'UEFI FD digest mismatch')
     require(PRELINK_KERNEL.is_file(), f'missing prelinked kernel: {PRELINK_KERNEL}')
+    from k70_diag_policy import needs_health, check_health_marker
+    if needs_health(vname):
+        check_health_marker(vname, PRELINK_KERNEL.read_bytes())
     require(DATA_SEED.is_file(), f'missing Data seed: {DATA_SEED}')
 
     if R2:

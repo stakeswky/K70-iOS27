@@ -51,4 +51,57 @@ struct Current {
         return true;
     }
 };
+
+// Seqlock-protected latest physical report for discrete on-change streams:
+//   - slot 2 (ALS):         4-byte int32_t millilux
+//   - slot 3 (Proximity):   1-byte uint8_t near/far
+//   - slot 5 (Orientation): 9-byte OrientationReport {mask, monotonic mach_absolute_time()}
+// Supports IOHIDDevice::getReport(kIOHIDReportTypeInput) on initial query / resubscribe
+// without synthesizing values prior to the first physical SSC sample.
+struct DiscreteCurrent {
+    static constexpr size_t kMaxBytes = 12;
+    unsigned version = 0, slot = 0, epoch = 0, len = 0, stopped = 0;
+    uint8_t raw[kMaxBytes] = {};
+
+    template<class T> static T load(const T &v) { return __atomic_load_n(&v, __ATOMIC_SEQ_CST); }
+    template<class T> static void put(T &v, T n) { __atomic_store_n(&v, n, __ATOMIC_SEQ_CST); }
+    void close() { put(stopped, 1u); }
+
+    static size_t expectedLen(unsigned which) {
+        if (which == 2u) return sizeof(int32_t);
+        if (which == 3u) return sizeof(uint8_t);
+        if (which == 5u) return sizeof(OrientationReport);
+        return 0;
+    }
+
+    bool publish(unsigned which, unsigned gen, const void *bytes, size_t n) {
+        const size_t want = expectedLen(which);
+        if (!want || n != want || !gen || !bytes || load(stopped)) return false;
+        const unsigned seq = load(version);
+        if ((seq & 1u) || seq > UINT32_MAX - 2u || (seq && (load(slot) != which || gen < load(epoch))))
+            return false;
+        put(version, seq + 1u);
+        put(slot, which);
+        put(epoch, gen);
+        put(len, unsigned(n));
+        const auto *src = static_cast<const uint8_t *>(bytes);
+        for (size_t i = 0; i < n; i++) put(raw[i], src[i]);
+        put(version, seq + 2u);
+        return !load(stopped);
+    }
+
+    bool copy(unsigned which, unsigned gen, unsigned id, uint64_t length, void *dst) const {
+        const size_t want = expectedLen(which);
+        if (!want || id || length != want || !gen || !dst || load(stopped)) return false;
+        const unsigned seq0 = load(version);
+        if (!seq0 || (seq0 & 1u)) return false;
+        const unsigned s = load(slot), e = load(epoch), n = load(len);
+        uint8_t tmp[kMaxBytes] = {};
+        for (size_t i = 0; i < want; i++) tmp[i] = load(raw[i]);
+        const unsigned seq1 = load(version);
+        if (seq0 != seq1 || load(stopped) || s != which || e != gen || n != want) return false;
+        memcpy(dst, tmp, want);
+        return true;
+    }
+};
 }

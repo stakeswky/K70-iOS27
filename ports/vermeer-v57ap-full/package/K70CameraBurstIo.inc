@@ -245,8 +245,9 @@ template<class W> struct BurstPath {
         return 0;
     }
 
-    int runSession(unsigned idx, unsigned push0, unsigned push1, bool keepFirst) {
+    int runSession(unsigned idx, unsigned push0, unsigned push1, unsigned queued) {
         auto &log = s.sess[idx];
+        const unsigned pushCount = queued >= 2u ? 0u : (2u - queued);
         log.firstPush[0] = push0; log.firstPush[1] = push1;
         inspected = maxScanUs = curSkipped = curCrcPass = curCrcFail = curTailFail = curPadFail = 0;
         hasPrev = false; allowInspect = false; sessionHalted = false; sessionArmed = false;
@@ -256,7 +257,7 @@ template<class W> struct BurstPath {
         log.startAddr = io.vfe(Writer::Address);
         log.startCons = io.vfe(Writer::Consumed);
 
-        burstIrq.reset(slotWord, push0, push1, true, keepFirst ? 1u : 2u);
+        burstIrq.reset(slotWord, push0, push1, true, pushCount);
         if (!burstIrq.open()) { log.rc = -30; return -30; }
         __atomic_store_n(&k70BurstArmed, 1u, __ATOMIC_RELEASE);
 
@@ -270,12 +271,14 @@ template<class W> struct BurstPath {
         store(io.csidBase(), Csid::VcDt, PathLatch::Running);
         store(io.front.va, Writer::Cfg, WmGate::Run);
         s.writer = 1;
-        if (!keepFirst) {
+        if (queued == 0u) {
             store(io.front.va, Writer::Address, slotWord[push0]);
             store(io.csidBase(), 0x18u, 0x100010u);
         }
-        store(io.front.va, Writer::Address, slotWord[push1]);
-        store(io.csidBase(), 0x18u, 0x100010u);
+        if (queued <= 1u) {
+            store(io.front.va, Writer::Address, slotWord[push1]);
+            store(io.csidBase(), 0x18u, 0x100010u);
+        }
         // Ensure CSID top mask is active for this session before resuming.
         store(io.csidBase(), K70Imx::Irq780::Top + 4, RdiArm::Sources | 1u);
         store(io.csidBase(), Csid::Ctrl, 1u);
@@ -324,7 +327,13 @@ template<class W> struct BurstPath {
             if (!sent) { log.stopRc = -10; }
             else {
                 opt.stopped = 1; log.stopOk = 1;
-                if (!wire.run(Optical::Access::VerifyOff)) { log.stopRc = -11; }
+                bool offOk = wire.run(Optical::Access::VerifyOff);
+                for (unsigned retry = 0; !offOk && retry < 6u; retry++) {
+                    if (!dry.route.owner.guard.gap([]() { IOSleep(10); }) || !owned()) break;
+                    offOk = wire.run(Optical::Access::VerifyOff);
+                }
+                if (offOk) opt.control = 0;
+                if (!offOk) { log.stopRc = -11; }
                 else {
                     opt.off = 1; log.offOk = 1;
                     const uint64_t tStop = timeUs();
@@ -410,17 +419,18 @@ template<class W> static bool streamBuffers(W &io, ReceiverPages<W> &pages,
     s.rc = path.resolveSlots();
     if (!s.rc) {
         s.phase = 2;
-        const int r0 = path.runSession(0, 0, 1, false);
+        const int r0 = path.runSession(0, 0, 1, 0u);
         if (!r0) {
             io.dry.route.owner.guard.gap([]() { IOSleep(20); });
             if (path.owned()) {
                 s.phase = 3;
-                // WM23 retains its single queued shadow slot across Stop->Cold->Run.
-                const unsigned lastSlot = Burst::slotOf(path.slotWord, s.sess[0].endAddr);
-                const bool held = lastSlot < Mem::Buffers && s.sess[0].endAddr != s.sess[0].endCons;
-                const unsigned p0 = held ? lastSlot : 0;
-                const unsigned p1 = (p0 + 1) % Mem::Buffers;
-                path.runSession(1, p0, p1, held);
+                // WM23 retains 0, 1, or 2 unconsumed slots across Stop->Cold->Run depending on
+                // whether a partial SOF arrived before halt (IMX355=1, OVX8000/OV16A1Q=2).
+                const auto plan = Burst::planResume(
+                    path.slotWord, s.sess[0].endAddr, s.sess[0].endCons,
+                    s.sess[0].posted, s.sess[0].doneCount, s.sess[0].sofCount,
+                    burstIrq.lastDoneSlot);
+                path.runSession(1, plan.push0, plan.push1, plan.queued);
             }
         }
     }

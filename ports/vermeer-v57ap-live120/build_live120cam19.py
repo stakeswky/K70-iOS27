@@ -1,0 +1,7 @@
+"""Build the cam18 camera and display stack with local K70 audio routing."""
+from pathlib import Path
+import runpy
+
+if __name__ == "__main__":
+    runpy.run_path(str(Path(__file__).with_name("build_live120cam18.py")),
+                   init_globals={"K70_LOCAL_AUDIO": True}, run_name="__main__")

@@ -117,12 +117,52 @@ inline unsigned pickNext(unsigned doneSlot, unsigned lastPushed) {
     return (doneSlot + 1u) % Buffers;
 }
 
+struct ResumePlan {
+    unsigned queued;    // 0, 1, or 2 slots already retained inside WM23 FIFO
+    unsigned pushCount; // 2 - queued addresses to write to Writer::Address before Run
+    unsigned push0;     // active slot (expected first Group12 slot)
+    unsigned push1;     // shadow slot (lastPushed)
+};
+
+// Plan WM23 FIFO state across Stop->Cold->Run sessions.
+// Accounts for both 1-slot retention (e.g. IMX355 where 1 partial SOF drained active)
+// and 2-slot retention (e.g. OVX8000/OV16A1Q where sof==done left active+shadow queued).
+inline ResumePlan planResume(const unsigned slotWord[Buffers],
+                             unsigned prevEndAddr, unsigned prevEndCons,
+                             uint64_t prevTotalInFifo, uint64_t prevCompleted,
+                             uint64_t prevSofCount, unsigned prevLastDoneSlot) {
+    ResumePlan p = {0u, 2u, 0u, 1u};
+    const unsigned lastSlot = slotOf(slotWord, prevEndAddr);
+    if (lastSlot >= Buffers) return p;
+    const unsigned consSlot = prevLastDoneSlot < Buffers ? prevLastDoneSlot : slotOf(slotWord, prevEndCons);
+    uint64_t avail = prevTotalInFifo > prevCompleted ? (prevTotalInFifo - prevCompleted) : 0ULL;
+    if (avail > 2ULL) avail = 2ULL;
+    const uint64_t extraSof = prevSofCount > prevCompleted ? (prevSofCount - prevCompleted) : 0ULL;
+    const uint64_t rem = avail > extraSof ? (avail - extraSof) : 0ULL;
+    if (rem == 0ULL || (prevEndAddr == prevEndCons && rem < 2ULL)) return p;
+    if (rem >= 2ULL && consSlot < Buffers && consSlot != lastSlot) {
+        p.queued = 2u;
+        p.pushCount = 0u;
+        p.push0 = pickNext(consSlot, lastSlot);
+        p.push1 = lastSlot;
+        return p;
+    }
+    if (prevEndAddr != prevEndCons) {
+        p.queued = 1u;
+        p.pushCount = 1u;
+        p.push0 = lastSlot;
+        p.push1 = (lastSlot + 1u) % Buffers;
+        return p;
+    }
+    return p;
+}
+
 struct Engine {
     enum Gate : unsigned { Closed = 0, Open = 1, Inside = 2, Closing = 3 };
     unsigned gate, activeMask, done, posted, irqs, late;
     unsigned sofCount, splitEof, rupOnly, busyHits, unexpectedSlot, rearmCount;
     unsigned slotWord[Buffers];
-    unsigned lastPushed, expectSlot, shortArmed, rearmPending, noRefill;
+    unsigned lastPushed, expectSlot, lastDoneSlot, shortArmed, rearmPending, noRefill;
     unsigned curHdr, curFtr, curLong, shortSeen, shortHdr, shortEcc;
     unsigned errTop, errRx, errRdi, errDone, errBus, errFault, errEcc, errCrc;
     int cpuBusySlot, error;
@@ -133,6 +173,7 @@ struct Engine {
         for (unsigned i = 0; i < Buffers; i++) slotWord[i] = words[i];
         lastPushed = push1;
         expectSlot = push0;
+        lastDoneSlot = Buffers;
         posted = initPosted;
         activeMask = (1u << push0) | (1u << push1);
         shortArmed = enableShort ? 1u : 0u;
@@ -255,6 +296,7 @@ struct Engine {
                                 curHdr = hdr; curFtr = ftr; curLong = 1u;
                             }
                             if (n == 0 && s != expectSlot) ++unexpectedSlot;
+                            lastDoneSlot = s;
                             auto &f = frames[n];
                             f.sof = qsof; f.eof = qeof; f.tick = tick;
                             f.pkt = pkt; f.hdr = curHdr; f.ftr = curFtr; f.rdi = rdi;

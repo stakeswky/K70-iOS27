@@ -17,6 +17,8 @@
 #include "K70SscAttribute.h"
 #include "K70SscAux.h"
 #include "K70SscBatch.h"
+#include "K70MotionReport.h"
+extern "C" void k70_backlight_ambient(int32_t mlux);
 #ifndef K70_MAG_PROFILE
 #define K70_MAG_PROFILE 0
 #endif
@@ -207,6 +209,32 @@ int sendSscRequest(uint64_t suidLow, uint64_t suidHigh, uint32_t msgId,
 
 using namespace K70Ssc;
 static bool publishMotion, publishProximity, publishTilt;
+static K70Motion::OrientationTracker orientTracker;
+static K70Motion::AlsThrottle alsThrottle;
+static int32_t lastProxPublished = -1;
+static unsigned alsPubCount = 0, orientPubCount = 0;
+static bool decodeCalLightVector(Reader r, int64_t fMilli[8], unsigned &dimsOut, unsigned &statusOut) {
+    unsigned key = 0, n = 0, dims = 0, status = 0;
+    uint64_t b = 0;
+    const uint8_t *v = nullptr;
+    int64_t vals[8] = {};
+    while (r.next(key, b, v, n)) {
+        if (key == 16 && !status && b > 0 && b <= 3) { status = (unsigned)b; continue; }
+        if ((key != 10 && key != 13) || !n || n % 4 || n > (16 - dims) * 4) return false;
+        for (unsigned j = 0; j < n; j += 4) {
+            uint32_t bits = 0;
+            memcpy(&bits, v + j, 4);
+            if (((bits >> 23) & 255u) == 255u) return false;
+            if (dims < 8u && !K70Motion::floatBitsToMilli64(bits, vals[dims])) return false;
+            ++dims;
+        }
+    }
+    if (r.bad || dims != 16u || !status) return false;
+    memcpy(fMilli, vals, sizeof(vals));
+    dimsOut = dims;
+    statusOut = status;
+    return true;
+}
 struct Packet {uint32_t node,port,epoch,len;uint8_t data[4064];};
 static Packet rx[24];
 static unsigned producer,consumer;
@@ -265,7 +293,9 @@ static bool body(Reader r,uint64_t lo,uint64_t hi,uint64_t client,bool commit) {
     const unsigned id=header.id,len=header.size;
     const uint64_t stamp=header.ticks;
     if(!commit)return true;
+#if defined(K70_SENSOR_HEXDUMP) && K70_SENSOR_HEXDUMP
     if(id==130){static unsigned ec=0; if(++ec<=16){printf("[k70-ssc-err] id=130 len=%u lo=%llx client=%llu hex=",len,(unsigned long long)lo,(unsigned long long)client);for(unsigned z=0;z<len&&z<32;z++)printf("%02x",msg[z]);printf("\n");}}
+#endif
 #if defined(K70_SSC_ERROR_TRACE) && K70_SSC_ERROR_TRACE
     if(id==130){
         // Some errors are emitted after lookup but before the channel is
@@ -299,6 +329,7 @@ static bool body(Reader r,uint64_t lo,uint64_t hi,uint64_t client,bool commit) {
             bool parsed=info.parse({msg,len},attrIndex,kSensorNames[i]);
             printf("[k70-attr] epoch=%u slot=%u candidate=%u bytes=%u parse=%d flags=0x%x chip=%d type=%d available=%d physical=%d stream=%u mhz=%d axes=%u\n",
                 epochSeen,i,s.candidate,len,parsed,info.mask,info.known,info.type,info.available,info.physical,info.stream,info.rateMilli,info.axisCount);
+#if defined(K70_SENSOR_HEXDUMP) && K70_SENSOR_HEXDUMP
             if(i==kMag || i==kMagCal || i==kAls){
                 for(unsigned off=0;off<len;off+=64){
                     printf("[k70-mag-attr] slot=%u off=%u len=%u hex=",i,off,len);
@@ -306,6 +337,7 @@ static bool body(Reader r,uint64_t lo,uint64_t hi,uint64_t client,bool commit) {
                     printf("\n");
                 }
             }
+#endif
             if(!parsed && ++s.seen<=2) {
                 Reader ar={msg,len};uint64_t av=0;unsigned t,z;const uint8_t *v;
                 for(unsigned b=0;b<38 && ar.next(t,av,v,z);++b){
@@ -374,8 +406,7 @@ static bool body(Reader r,uint64_t lo,uint64_t hi,uint64_t client,bool commit) {
         if(i==kMag){
             __atomic_fetch_add(&fieldCounts[K70Ssc::fieldClass(id)],1u,__ATOMIC_RELAXED);
             static unsigned mc=0; if(++mc<=12){
-                printf("[k70-mag-raw] n=%u id=%u len=%u tick=%llu hex=",mc,id,len,(unsigned long long)stamp);
-                for(unsigned z=0;z<len&&z<48;z++)printf("%02x",msg[z]);printf("\n");
+                printf("[k70-mag-raw] n=%u id=%u len=%u tick=%llu\n",mc,id,len,(unsigned long long)stamp);
             }
         }
         if(i==kMagCal){
@@ -383,7 +414,7 @@ static bool body(Reader r,uint64_t lo,uint64_t hi,uint64_t client,bool commit) {
             // event IDs, never calibration contents. No persistent updates.
             if(stamp<=s.auxLast)return false;
             s.auxLast=stamp;
-            if(++s.aux<=8){printf("[k70-aux] epoch=%u slot=%u notification=%u bytes=%u hex=",epochSeen,i,id,len);for(unsigned z=0;z<len&&z<48;z++)printf("%02x",msg[z]);printf("\n");}
+            ++s.aux;
             return true;
         }
         if(id==768) {
@@ -405,17 +436,46 @@ static bool body(Reader r,uint64_t lo,uint64_t hi,uint64_t client,bool commit) {
             s.auxLast=stamp;++s.aux;return true;
         }
         if(id==1022)return true; // metadata, never a measurement
-        // The stock streaming light channel has its own vendor layout.
-        // Do not send that vector to the lux service as a primary light sample.
+        // TCS3720 under-OLED ambient_light_cal_strm emits float[16] with calibrated
+        // RGBC channels (f[2]=gain, f[3]=atime_us, f[4..7]=C,R,G,B). Compute real
+        // calibrated millilux using vermeer factory coefficients and throttle HID updates.
         if(i==kLightAux || (i==kAls && alsStream)) {
-            LightVector v={};
-            if(id!=1025 || !stamp || stamp<=s.auxLast || !v.decode({msg,len}))return false;
+            int64_t fMilli[8]={};
+            unsigned dims=0,status=0;
+            if(id!=1025 || !stamp || stamp<=s.auxLast || !decodeCalLightVector({msg,len},fMilli,dims,status))return false;
             s.auxLast=stamp;++s.aux;
-            s.vMilli[0]=v.field0;
-            if(s.aux<=5){printf("[k70-als-hex] seq=%u f0=%d dim=%u status=%u len=%u hex=",s.aux,v.field0,v.dims,v.status,len);for(unsigned z=0;z<len&&z<48;z++)printf("%02x",msg[z]);printf("\n");}
-            if(s.aux<=5 || !(s.aux%100))printf("[k70-als-vector] epoch=%u seq=%u ticks=%llu dim=%u status=%u f0=%d lux_unconfirmed=1\n",epochSeen,s.aux,stamp,v.dims,v.status,v.field0);
+            const int32_t f0=(fMilli[0]>0x7fffffffLL?0x7fffffff:(fMilli[0]<-0x7fffffffLL?-0x7fffffff:int32_t(fMilli[0])));
+#if defined(K70_SENSOR_HEXDUMP) && K70_SENSOR_HEXDUMP
+            if(s.aux<=5){printf("[k70-als-hex] seq=%u f0=%d dim=%u status=%u len=%u hex=",s.aux,f0,dims,status,len);for(unsigned z=0;z<len&&z<48;z++)printf("%02x",msg[z]);printf("\n");}
+#endif
+            if(i==kAls && alsStream) {
+                int32_t mlux=0;
+                if(K70Motion::decodeTcs3720Millilux(fMilli,mlux)) {
+                    if (status && publishMotion && k70_qrtr_epoch()==epochSeen) k70_backlight_ambient(mlux);
+                    uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
+                    s.last=stamp;s.nVals=1;s.vMilli[0]=mlux;
+                    if(!s.samples)s.firstNs=ns;
+                    s.lastNs=ns;s.samples++;sampled|=1u<<kAls;
+                    if(publishMotion && k70_qrtr_epoch()==epochSeen && alsThrottle.shouldPublish(stamp,mlux)) {
+#if defined(K70_MOTION_INTERVAL)
+                        int rc=k70_motion_report_configured(epochSeen,kAls,stamp,&mlux,1,0);
+#else
+                        int rc=k70_motion_report(epochSeen,kAls,stamp,&mlux,1);
+#endif
+                        if(!rc)alsThrottle.record(stamp,mlux);
+                        ++alsPubCount;
+                        if(alsPubCount<=12 || !(alsPubCount%64))
+                            printf("[k70-als-lux] epoch=%u pub=%u mlux=%d gain=%lld atime=%lld ticks=%llu rc=0x%x\n",
+                                   epochSeen,alsPubCount,mlux,(long long)((fMilli[2]+500LL)/1000LL),
+                                   (long long)(fMilli[3]/1000LL),(unsigned long long)stamp,(unsigned)rc);
+                    }
+                }
+            } else {
+                s.vMilli[0]=f0;
+            }
+            if(s.aux<=5 || !(s.aux%100))printf("[k70-als-vector] epoch=%u seq=%u ticks=%llu dim=%u status=%u f0=%d mlux=%d\n",epochSeen,s.aux,(unsigned long long)stamp,dims,status,f0,s.vMilli[0]);
             if(withAux && stamp==gSensors[kAls].last)
-                printf("[k70-als-pair] ticks=%llu equal_first=%d units=unconfirmed\n",stamp,v.field0==gSensors[kAls].vMilli[0]);
+                printf("[k70-als-pair] ticks=%llu equal_first=%d units=unconfirmed\n",(unsigned long long)stamp,f0==gSensors[kAls].vMilli[0]);
             return true;
         }
         Sample value={};
@@ -453,25 +513,45 @@ static bool body(Reader r,uint64_t lo,uint64_t hi,uint64_t client,bool commit) {
                    epochSeen,i,s.samples,stamp,ns,s.nVals,s.vMilli[0],s.vMilli[1],s.vMilli[2]);
         if(publishMotion && (i==kAcc || i==kGyro || i==kAls || (i==kProx && publishProximity) || i==kMag) &&
            k70_qrtr_epoch()==epochSeen) {
-            uint64_t begin=mach_absolute_time();
+            if(i==kProx) {
+                // Publish Proximity (slot 3) on-change only (initial state + 0<->1 transitions).
+                if(lastProxPublished!=s.vMilli[0]) {
 #if defined(K70_MOTION_INTERVAL)
-            const int32_t rateMilli=s.confirmed && s.configBytes?s.physical.rateMilli:0;
-            int rc=k70_motion_report_configured(epochSeen,i,stamp,s.vMilli,s.nVals,rateMilli);
+                    int rc=k70_motion_report_configured(epochSeen,kProx,stamp,s.vMilli,s.nVals,0);
 #else
-            int rc=k70_motion_report(epochSeen,i,stamp,s.vMilli,s.nVals);
+                    int rc=k70_motion_report(epochSeen,kProx,stamp,s.vMilli,s.nVals);
 #endif
-            if(s.samples<=120 || (s.samples>=850 && s.samples<=980) || s.samples%100==0)
-                printf("[k70-motion] submit epoch=%u slot=%u ticks=%llu rc=0x%x before=%llu after=%llu consumer=unconfirmed\n",epochSeen,i,stamp,(unsigned)rc,begin,mach_absolute_time());
-            // Report 5 is derived exclusively from this accepted accelerometer
-            // sample. It never sets an SSC discovery or physical sample bit.
-            if(i==kAcc && publishTilt && !rc && k70_qrtr_epoch()==epochSeen) {
+                    if(!rc)lastProxPublished=s.vMilli[0];
+                    printf("[k70-prox-hid] epoch=%u state=%d ticks=%llu rc=0x%x\n",
+                           epochSeen,s.vMilli[0],(unsigned long long)stamp,(unsigned)rc);
+                }
+            } else {
+                uint64_t begin=mach_absolute_time();
 #if defined(K70_MOTION_INTERVAL)
-                int tilt=k70_motion_report_configured(epochSeen,5,stamp,s.vMilli,s.nVals,rateMilli);
+                const int32_t rateMilli=s.confirmed && s.configBytes?s.physical.rateMilli:0;
+                int rc=k70_motion_report_configured(epochSeen,i,stamp,s.vMilli,s.nVals,rateMilli);
 #else
-                int tilt=k70_motion_report(epochSeen,5,stamp,s.vMilli,s.nVals);
+                int rc=k70_motion_report(epochSeen,i,stamp,s.vMilli,s.nVals);
 #endif
-                if(s.samples<=3 || s.samples%100==0)
-                    printf("[k70-tilt] epoch=%u source_slot=0 ticks=%llu rc=0x%x consumer=unconfirmed\n",epochSeen,stamp,(unsigned)tilt);
+                if(s.samples<=120 || (s.samples>=850 && s.samples<=980) || s.samples%100==0)
+                    printf("[k70-motion] submit epoch=%u slot=%u ticks=%llu rc=0x%x before=%llu after=%llu consumer=unconfirmed\n",epochSeen,i,(unsigned long long)stamp,(unsigned)rc,(unsigned long long)begin,(unsigned long long)mach_absolute_time());
+                // Report 5 is discrete UIDeviceOrientation derived exclusively from accepted
+                // physical accelerometer samples, emitted ONLY on debounced state transitions.
+                if(i==kAcc && publishTilt && !rc && k70_qrtr_epoch()==epochSeen) {
+                    uint8_t state=0;
+                    int32_t mask=0;
+                    if(orientTracker.update(stamp,s.vMilli,s.nVals,state,mask)) {
+#if defined(K70_MOTION_INTERVAL)
+                        int orc=k70_motion_report_configured(epochSeen,5,stamp,&mask,1,0);
+#else
+                        int orc=k70_motion_report(epochSeen,5,stamp,&mask,1);
+#endif
+                        ++orientPubCount;
+                        printf("[k70-orient] epoch=%u n=%u state=%u usage=0x%x mask=0x%02x ticks=%llu rc=0x%x\n",
+                               epochSeen,orientPubCount,unsigned(state),0x64u+unsigned(state),
+                               unsigned(mask),(unsigned long long)stamp,(unsigned)orc);
+                    }
+                }
             }
         }
         return true;
@@ -608,6 +688,7 @@ static void resetSsc() {
     gSscNode=gSscPort=boundInst=0;
     memset(pending,0,sizeof pending);memset(gSensors,0,sizeof gSensors);
     logicalProx={};
+    orientTracker.reset();alsThrottle.reset();lastProxPublished=-1;alsPubCount=orientPubCount=0;
 #if K70_MAG_PROFILE==2
     magDispatch={};invalidHeaders=unmatchedHeaders=0;
 #endif
@@ -701,10 +782,10 @@ extern "C" void k70_sensor_probe_start(void) {
     if(withAux)printf("[k70-aux] lookup=1 light=parallel magnetic=metadata_only\n");
     printf("[k70-delivery] alternate_light=%d nonwake_mag=%d\n",alsStream,magNoWake);
     publishMotion=enabled==5;
-    publishProximity=publishMotion && (alt==6 || alt==8 || compareProximity);
-    publishTilt=publishMotion && (alt==7 || alt==8);
-    if(publishProximity)printf("[k70-prox] hid=1 source=769 near=1 far=0 adc_export=0\n");
-    if(publishTilt)printf("[k70-tilt] hid=1 source=accel unit=centidegree consumer=unconfirmed\n");
+    publishProximity=publishMotion;
+    publishTilt=publishMotion;
+    if(publishProximity)printf("[k70-prox] hid=1 source=769 mode=on_change near=1 far=0 adc_export=0\n");
+    if(publishTilt)printf("[k70-orient] hid=1 source=accel mode=discrete usages=0xff0c:0x64-0x6a\n");
     thread_t th = nullptr;
     if (kernel_thread_start(sensorThread, nullptr, &th) == KERN_SUCCESS)
         thread_deallocate(th);

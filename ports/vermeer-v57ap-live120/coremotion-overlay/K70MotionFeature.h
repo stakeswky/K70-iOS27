@@ -6,11 +6,11 @@
 #include "K70MotionReport.h"
 namespace K70Motion {
 struct FeatureDescriptor {
-    uint8_t data[64];unsigned n;
+    uint8_t data[80];unsigned n;
     bool build(unsigned slot,bool configured){
         Descriptor base={};n=0;
         if(!base.build(slot) || !base.n || base.data[base.n-1]!=0xc0)return false;
-        const bool accepts=slot==0 || slot==1 || slot==5;
+        const bool accepts=slot==0 || slot==1;
         if(configured!=accepts)return false;
         if(!accepts){n=base.n;memcpy(data,base.data,n);return true;}
         // Unit is SI seconds x 10^-6. This is not an extra input axis.
@@ -26,7 +26,7 @@ struct FeatureDescriptor {
 };
 struct Period {
     uint64_t stamp=0;
-    static bool slotEnabled(unsigned slot){return slot==0 || slot==1 || slot==5;}
+    static bool slotEnabled(unsigned slot){return slot==0 || slot==1;}
     bool publish(unsigned slot,unsigned epoch,uint32_t us){
         if(!epoch || !slotEnabled(slot) || !us || us>1000000000u)return false;
         uint64_t value=uint64_t(epoch)<<32|us;
